@@ -160,6 +160,53 @@ export async function shipBackorders(page, { orderCode, ids = null, execute = fa
   }, { orderCode, ids, execute: !!execute });
 }
 
+// CANCEL named back orders — the site's own cancel (phoenix.js cancelBackorders:
+// DELETE /api/internal/backorders/{id}). Used when we buy the line elsewhere instead (Dec, 2026-11-30:
+// Raw Merchandise ringers moved to Ralawise). ids are required and each must match expectSku when
+// given, so a stale id can never cancel some other line. execute=false only LISTS what would go.
+// Verified by reading the list back: a cancelled id must be gone.
+export async function cancelBackorders(page, { ids = [], expectSku = null, execute = false } = {}) {
+  const want = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean);
+  if (!want.length) throw new Error('cancelBackorders: ids[] required');
+  await page.goto(`${BASE}/orders/backorders`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+  return page.evaluate(async ({ want, expectSku, execute }) => {
+    const csrf = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+    const hdr = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-TOKEN': csrf };
+    const listAll = async () => {
+      const all = [];
+      for (let p = 1; p <= 20; p++) {
+        const r = await fetch(`/api/internal/backorders/page?q=&sort-by=created_at-desc&page=${p}`, { headers: hdr });
+        const j = await r.json().catch(() => null);
+        if (!j || !Array.isArray(j.data)) return { error: `backorders page ${p} HTTP ${r.status}`, all };
+        all.push(...j.data);
+        if (!j.last_page || p >= j.last_page) break;
+      }
+      return { all };
+    };
+    const before = await listAll();
+    if (before.error) return { ok: false, error: before.error };
+    const lines = want.map((id) => {
+      const b = before.all.find((x) => Number(x.id) === id);
+      if (!b) return { id, error: 'not on the back-order list' };
+      const l = { id, sku: b.sku, qty: b.backorder, ref: String(b.reference || '').trim(), order: b.order && b.order.code, can_cancel: !!b.can_cancel, locked: !!b.locked };
+      if (expectSku && String(b.sku).replace(/[\s/-]/g, '').toUpperCase() !== String(expectSku).replace(/[\s/-]/g, '').toUpperCase()) l.error = `sku ${b.sku} is not ${expectSku}`;
+      else if (!b.can_cancel || b.locked) l.error = 'PenCarrie will not let this line be cancelled';
+      return l;
+    });
+    if (!execute) return { ok: lines.every((l) => !l.error), dryRun: true, wouldCancel: lines, csrf: !!csrf };
+    for (const l of lines) {
+      if (l.error) continue;
+      const r = await fetch(`/api/internal/backorders/${l.id}`, { method: 'DELETE', headers: hdr });
+      l.status = r.status; l.body = (await r.text().catch(() => '')).slice(0, 300);
+      await new Promise((res) => setTimeout(res, 500));
+    }
+    await new Promise((res) => setTimeout(res, 1500));
+    const after = await listAll();
+    for (const l of lines) if (!l.error) l.verified = !after.error && !after.all.some((x) => Number(x.id) === l.id);
+    return { ok: lines.every((l) => l.verified), cancelled: lines };
+  }, { want, expectSku, execute: !!execute });
+}
+
 // The worker's contract expects these; this module never places anything.
 export async function stage() { return { ready: false, note: 'read-only module — use opts.ordersList' }; }
 export async function place() { throw new Error('pencarrieweb is read-only'); }

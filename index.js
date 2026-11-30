@@ -122,6 +122,8 @@ async function runOrderInner({ supplier, ref, lines, opts = {}, execute }) {
     // Read-only page explorer (pencarrieweb back orders): what the page shows and the data calls it makes.
     // Release available back orders onto an existing order (pencarrieweb). Sends only with execute:true.
     if (opts.shipBackorders && mod.shipBackorders) { const sb = await mod.shipBackorders(page, { ...opts.shipBackorders, execute: execute === true }); await closeQuietly(browser); return { supplier, ref, shipBackorders: true, ...sb, ms: Date.now() - t0 }; }
+    // Cancel named back orders (pencarrieweb). Sends only with execute:true and reads the list back.
+    if (opts.cancelBackorders && mod.cancelBackorders) { const cb = await mod.cancelBackorders(page, { ...opts.cancelBackorders, execute: execute === true }); await closeQuietly(browser); return { supplier, ref, cancelBackorders: true, ...cb, ms: Date.now() - t0 }; }
     if (opts.backorders && mod.backorders) { const bo = await mod.backorders(page, { ...opts, ref }); await closeQuietly(browser); return { ok: true, backorders: true, supplier, ref, ...bo, ms: Date.now() - t0 }; }
     // Ask the portal WHY a line was dropped. Read-only: searches and reads, never touches the
     // basket or the checkout. opts.diagnose = ['<code>', …] (or true, to take them from lines[]).
