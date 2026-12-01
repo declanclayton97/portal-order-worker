@@ -270,6 +270,16 @@ export async function stage(page, { lines = [], skipInvalid = false } = {}) {
 export async function checkoutProbe(page, opts = {}) { return checkoutRehearsal(page, { ref: (opts && opts.ref) || 'REHEARSAL' }); }
 
 // Only ever called on a basket stage() found empty, so everything in it is ours.
+// opts.clearBasket — empty a basket someone else left (shared login). Only with execute:true AND a
+// person's say-so: Dec, 1 Dec 2026 ("you can clear the cart, it is just some stale items"). Without
+// execute it only reports what is in the basket.
+export async function clearBasket(page, { execute = false } = {}) {
+  const before = await basketState(page);
+  if (!execute) return { cleared: false, dryRun: true, before: { items: before.items, rows: before.rows } };
+  const after = await emptyBasket(page);
+  return { cleared: !!after.empty, before: { items: before.items, rows: before.rows }, after };
+}
+
 async function emptyBasket(page) {
   await page.goto(`${BASE}/basket`, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(2000);
