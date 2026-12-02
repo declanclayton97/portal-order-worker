@@ -185,6 +185,61 @@ async function selectInvoicePayment(page) {
   return { paymentSelected: true };
 }
 
+// ADD ONE LINE FROM THE PRODUCT PAGE. The CSV import silently refuses some live, in-stock codes:
+// 62109504154 (6210 Navy/Black 154) on 2 Dec 2026 showed "In stock 17" on the product page while
+// three imports dropped it. The product page lists every article as its own row (stock code, EAN,
+// size, stock, qty box, cart button), so a refused line can be added the way a person would: search
+// the code, find the row whose text carries it, set the qty, press that row's cart button. Returns
+// what it did; the unit-count gate in stage() still decides whether the order is ready.
+async function addFromProductPage(page, code, qty) {
+  const out = { code, qty, added: false };
+  try {
+    await page.goto(`${config.base}/en`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await dismissConsent(page);
+    await page.waitForTimeout(800);
+    const toggle = await page.evaluate(() => {
+      const el = [...document.querySelectorAll('a, button')].find((e) => e.offsetParent !== null && /search/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')));
+      if (!el) return null; if (!el.id) el.id = 'clx-tg-' + Math.floor(performance.now()); return el.id;
+    }).catch(() => null);
+    if (toggle) { await page.click('#' + toggle).catch(() => {}); await page.waitForTimeout(1000); }
+    const box = await page.evaluate(() => {
+      const e = [...document.querySelectorAll('input')].find((x) => x.offsetParent !== null && x.type !== 'hidden' && (x.type === 'search' || /search/i.test(`${x.name} ${x.id} ${x.placeholder}`)));
+      if (!e) return null; if (!e.id) e.id = 'clx-sb-' + Math.floor(performance.now()); return e.id;
+    }).catch(() => null);
+    if (!box) { out.reason = 'no search box'; return out; }
+    await page.fill('#' + box, String(code)).catch(() => {});
+    await page.press('#' + box, 'Enter').catch(() => {});
+    await page.waitForLoadState('domcontentloaded').catch(() => {});
+    await page.waitForTimeout(3000);
+    out.url = page.url();
+    const before = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
+    // The row: the smallest element whose text carries the code AND that holds a qty input.
+    const target = await page.evaluate((code) => {
+      const rows = [...document.querySelectorAll('tr, li, .row, div')].filter((el) => el.offsetParent !== null
+        && (el.innerText || '').replace(/\s/g, '').includes(code) && el.querySelector('input[name*="Quantity" i], input[type="number"], input.qty'));
+      if (!rows.length) return null;
+      rows.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+      const row = rows[0];
+      const inp = row.querySelector('input[name*="Quantity" i], input[type="number"], input.qty');
+      const btns = [...row.querySelectorAll('button, a, input[type="submit"]')].filter((b) => b.offsetParent !== null && b !== inp);
+      const btn = btns.find((b) => /cart|basket|add|buy|köp/i.test(`${b.className} ${b.id} ${b.getAttribute('title') || ''} ${b.getAttribute('aria-label') || ''} ${b.innerText || ''} ${b.innerHTML.slice(0, 200)}`)) || btns[btns.length - 1];
+      if (!inp || !btn) return { rowText: (row.innerText || '').replace(/\s+/g, ' ').slice(0, 200), noControl: true };
+      if (!inp.id) inp.id = 'clx-q-' + Math.floor(performance.now());
+      if (!btn.id) btn.id = 'clx-b-' + Math.floor(performance.now());
+      return { inp: inp.id, btn: btn.id, rowText: (row.innerText || '').replace(/\s+/g, ' ').slice(0, 200), btnHtml: btn.outerHTML.slice(0, 200) };
+    }, String(code)).catch((e) => ({ error: String(e.message || e) }));
+    out.target = target;
+    if (!target || !target.inp) { out.reason = target && target.noControl ? 'row found but no qty/cart control' : 'no row carrying the code'; return out; }
+    await page.fill('#' + target.inp, String(qty)).catch(() => {});
+    await page.click('#' + target.btn).catch(() => {});
+    await page.waitForTimeout(3500);
+    const after = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
+    out.cartBefore = before; out.cartAfter = after;
+    out.added = after != null && before != null ? after > before : null;
+  } catch (e) { out.reason = String(e.message || e); }
+  return out;
+}
+
 // stage: import the basket and get to a ready-to-place Checkout page (imports + PO + payment
 // selected). NEVER places. Returns readiness + diagnostics.
 export async function stage(page, { lines, keepBasket, purchaseOrder, ref } = {}) {
@@ -217,6 +272,21 @@ export async function stage(page, { lines, keepBasket, purchaseOrder, ref } = {}
   // not count the cart", and `ready` came back TRUE with nothing in it. Caught 2026-08-25 asking
   // for 2 units, getting 0, and being told it was ready to place. This is the only placement guard
   // there is, so it must not fail open on the one value that means "nothing went in".
+  // Refused by the import but wanted: add from the product page, then read the basket again.
+  let pageAdds = [];
+  {
+    const missing0 = diffRequestedAgainstCart(lines, cart.lines, typeof cart.qtySum === 'number');
+    if (missing0.length && missing0.length <= 5) {
+      for (const m of missing0) pageAdds.push(await addFromProductPage(page, m.stockCode, m.wanted - (m.inCart || 0)));
+      await page.goto(`${config.base}/en/Checkout`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await dismissConsent(page);
+      await page.waitForTimeout(2500);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { cart = await basketInfo(page); pay = await selectInvoicePayment(page); poRes = await setPO(page, po); break; }
+        catch (e) { await page.waitForTimeout(2500); }
+      }
+    }
+  }
   const cartUnits = typeof cart.qtySum === 'number' ? cart.qtySum
     : (cart.totalText != null ? cart.totalText : null);
   const cartReadable = typeof cart.qtySum === 'number';
@@ -239,7 +309,7 @@ export async function stage(page, { lines, keepBasket, purchaseOrder, ref } = {}
   return {
     imported: importOk, hasInvalidLines: hasInvalid, importSteps: imp.steps,
     expectedUnits, cart, payment: pay, po: poRes, checkoutUrl: page.url(), ready, screenshot,
-    missingLines,
+    missingLines, pageAdds,
   };
 }
 
