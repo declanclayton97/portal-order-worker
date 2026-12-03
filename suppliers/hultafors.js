@@ -231,36 +231,32 @@ async function addViaMatrix(page, code, qty) {
   out.cell = { i: hit.i, fields: hit.fields, max: hit.max, attrs: hit.attrs };
   if (/disabled|noQtyAvailable|not available to order/i.test(String(hit.attrs || ''))) { out.reason = 'matrix cell is locked: ' + String(hit.attrs).match(/placeholder=[^=]*?(?= \w+=)/)?.[0]; out.locked = true; return out; }
   const before = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
-  await page.fill('#' + hit.qtyId, String(qty)).catch(() => {});
-  await page.evaluate((qid) => { const q = document.getElementById(qid); if (q) { for (const t of ['input', 'keyup', 'change', 'blur']) q.dispatchEvent(new Event(t, { bubbles: true })); } }, hit.qtyId).catch(() => {});
-  const btn = await page.evaluate((qid) => {
+  // The site's own handler (bundle: PT…AddToBasketByAttributeMatrix, bound with
+  // $('body').on('click', '.js-addtobasket-by-attributematrix', …)): it serialises the
+  // .js-add-to-basket-by-attribute-matrix container and POSTs Basket/AddToBasketByAttributesMatrix
+  // with every cell whose value is not "0". So: set this cell's value, zero the rest, click that button.
+  const btn = await page.evaluate(({ qid, qty }) => {
     const q = document.getElementById(qid);
-    const form = q && q.closest('form');
-    const desc = (x) => `${x.tagName}|${(x.innerText || x.value || '').trim().slice(0, 30)}|${x.className}|${x.getAttribute('type') || ''}|${x.getAttribute('data-toggle') || ''}`;
-    const pool = [...document.querySelectorAll('button, input[type="submit"], input[type="button"], a')]
-      .filter((x) => !x.getAttribute('data-toggle'));                 // tab headers are not submit buttons
-    // 1) the matrix's own add control: same class stem as the qty boxes, without "-qty"
-    let b = pool.find((x) => /matrix-add-to-basket(?!-qty)/i.test(x.className || ''));
-    // 2) a submit inside the matrix's form
-    if (!b && form) b = [...form.querySelectorAll('button, input[type="submit"]')].find((x) => !x.getAttribute('data-toggle'));
-    // 3) any visible add-to-basket control that is not a tab
-    if (!b) b = pool.filter((x) => x.offsetParent !== null).find((x) => /add to (basket|cart)|add$/i.test(`${x.innerText || ''} ${x.value || ''}`.trim()));
-    const formBtns = form ? [...form.querySelectorAll('button, input[type="submit"], input[type="button"], a')].map(desc).slice(0, 12) : [];
-    if (!b) return { id: null, formBtns, hasForm: !!form, formAction: form && form.getAttribute('action') };
+    const box = (q && q.closest('.js-add-to-basket-by-attribute-matrix')) || document.querySelector('.js-add-to-basket-by-attribute-matrix');
+    if (box) box.querySelectorAll('.attribute-matrix-add-to-basket-qty').forEach((e) => { if (e !== q) e.value = '0'; });
+    if (q) { q.value = String(qty); q.dispatchEvent(new Event('change', { bubbles: true })); }
+    const b = (box && box.querySelector('.js-addtobasket-by-attributematrix')) || document.querySelector('.js-addtobasket-by-attributematrix');
+    if (!b) return { id: null, hasBox: !!box };
     if (!b.id) b.id = 'clx-mxb-' + Math.floor(performance.now());
-    return { id: b.id, html: b.outerHTML.slice(0, 250), formBtns, hasForm: !!form, formAction: form && form.getAttribute('action') };
-  }, hit.qtyId).catch((e) => ({ id: null, error: String(e.message || e) }));
+    return { id: b.id, html: b.outerHTML.slice(0, 250), hasBox: !!box, qtyNow: q && q.value };
+  }, { qid: hit.qtyId, qty }).catch((e) => ({ id: null, error: String(e.message || e) }));
   out.button = btn;
-  if (!btn || !btn.id) { out.reason = 'no Add to basket button for the matrix'; return out; }
-  await page.click('#' + btn.id, { timeout: 5000 }).catch(async () => {
-    out.clickFallback = true;
-    await page.evaluate((id) => { const e = document.getElementById(id); if (e) e.click(); }, btn.id).catch(() => {});
-  });
+  if (!btn || !btn.id) { out.reason = 'no .js-addtobasket-by-attributematrix button on the page'; return out; }
+  const resp = page.waitForResponse((r) => /AddToBasketByAttributesMatrix/i.test(r.url()), { timeout: 15000 }).catch(() => null);
+  await page.evaluate((id) => { const e = document.getElementById(id); if (e) e.click(); }, btn.id).catch(() => {});
+  const r = await resp;
+  if (r) { out.post = { status: r.status() }; try { out.post.body = (await r.text()).slice(0, 300); } catch {} }
   await page.waitForTimeout(3500);
   const after = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
   out.cartBefore = before; out.cartAfter = after;
-  out.added = before != null && after != null && after > before;
-  if (!out.added) out.reason = `cart count ${before} -> ${after}`;
+  // The basket re-read in stage() is the real check; the site's own Success flag or a higher cart count is enough here.
+  out.added = (before != null && after != null && after > before) || /"success"\s*:\s*true/i.test((out.post && out.post.body) || '');
+  if (!out.added) out.reason = `cart count ${before} -> ${after}; post ${out.post ? out.post.status + ' ' + (out.post.body || '').slice(0, 120) : 'none seen'}`;
   return out;
 }
 
