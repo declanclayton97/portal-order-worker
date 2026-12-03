@@ -705,6 +705,20 @@ export async function diagnose(page, { codes = [], shots = 2 } = {}) {
         }).catch(() => null);
         return { toggle: tog, ...(grid || { note: 'matrix opened but could not be read' }) };
       })();
+      // How the matrix adds to the basket: every element whose class mentions add-to-basket, and the
+      // site's own script code around "matrix-add-to-basket", so the add can be driven the site's way.
+      r.matrixHandler = await page.evaluate(async () => {
+        const els = [...document.querySelectorAll('[class*="add-to-basket"], [class*="addtobasket"], [data-url], [data-action]')]
+          .filter((e) => !/attribute-matrix-add-to-basket-qty/.test(e.className || ''))
+          .map((e) => `${e.tagName}|${(e.innerText || e.value || '').trim().slice(0, 30)}|${e.className}|${e.getAttribute('data-url') || e.getAttribute('data-action') || e.getAttribute('href') || ''}|vis=${e.offsetParent !== null}`).slice(0, 25);
+        const hits = [];
+        const srcs = [...document.scripts].map((sc) => sc.src).filter(Boolean);
+        const inline = [...document.scripts].filter((sc) => !sc.src).map((sc) => sc.textContent);
+        const scan = (txt, from) => { let i = -1; let n = 0; while ((i = txt.indexOf('add-to-basket', i + 1)) !== -1 && n < 6) { hits.push({ from, at: i, code: txt.slice(Math.max(0, i - 500), i + 900) }); n++; } };
+        inline.forEach((t, k) => scan(t || '', 'inline#' + k));
+        for (const u of srcs.slice(0, 25)) { try { const t = await (await fetch(u)).text(); if (/add-to-basket|AddToBasket|addToBasket/i.test(t)) scan(t, u); } catch {} }
+        return { els, srcs: srcs.slice(0, 25), hits: hits.slice(0, 10) };
+      }).catch((e) => ({ error: String(e.message || e) }));
       // The hidden Products[i].* fields behind each matrix cell — what addViaMatrix matches on.
       r.matrixFields = await page.evaluate((code) => {
         const groups = {};
