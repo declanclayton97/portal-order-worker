@@ -228,21 +228,25 @@ async function addViaMatrix(page, code, qty) {
     || String(g.attrs || '').includes(code));
   if (!hit) { out.reason = `no matrix cell carries ${code} (${mx.groups.length} cells read)`; return out; }
   if (!hit.qtyId) { out.reason = 'matrix cell has no quantity box'; return out; }
-  out.cell = { i: hit.i, fields: hit.fields, max: hit.max };
+  out.cell = { i: hit.i, fields: hit.fields, max: hit.max, attrs: hit.attrs };
+  if (/disabled|noQtyAvailable|not available to order/i.test(String(hit.attrs || ''))) { out.reason = 'matrix cell is locked: ' + String(hit.attrs).match(/placeholder=[^=]*?(?= \w+=)/)?.[0]; out.locked = true; return out; }
   const before = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
   await page.fill('#' + hit.qtyId, String(qty)).catch(() => {});
+  await page.evaluate((qid) => { const q = document.getElementById(qid); if (q) { for (const t of ['input', 'keyup', 'change', 'blur']) q.dispatchEvent(new Event(t, { bubbles: true })); } }, hit.qtyId).catch(() => {});
   const btn = await page.evaluate((qid) => {
     const q = document.getElementById(qid);
     const form = q && q.closest('form');
-    const scope = form || document;
-    const b = [...scope.querySelectorAll('button, input[type="submit"], a')].filter((x) => x.offsetParent !== null)
-      .find((x) => /add to (basket|cart)/i.test(`${x.innerText || ''} ${x.value || ''}`));
+    const all = [...(form || document).querySelectorAll('button, input[type="submit"], a')].filter((x) => x.offsetParent !== null)
+      .filter((x) => /add to (basket|cart)/i.test(`${x.innerText || ''} ${x.value || ''}`));
+    // The matrix has its own button; the dropdown form above it has another. Prefer the matrix one.
+    const b = all.find((x) => /matrix/i.test(`${x.className} ${x.id} ${x.getAttribute('data-action') || ''}`)) || all[all.length - 1];
     if (!b) return null;
     if (!b.id) b.id = 'clx-mxb-' + Math.floor(performance.now());
-    return b.id;
+    return { id: b.id, html: b.outerHTML.slice(0, 250), candidates: all.length };
   }, hit.qtyId).catch(() => null);
+  out.button = btn;
   if (!btn) { out.reason = 'no Add to basket button for the matrix'; return out; }
-  await page.click('#' + btn).catch(() => {});
+  await page.click('#' + btn.id).catch(() => {});
   await page.waitForTimeout(3500);
   const after = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
   out.cartBefore = before; out.cartAfter = after;
