@@ -236,17 +236,26 @@ async function addViaMatrix(page, code, qty) {
   const btn = await page.evaluate((qid) => {
     const q = document.getElementById(qid);
     const form = q && q.closest('form');
-    const all = [...(form || document).querySelectorAll('button, input[type="submit"], a')].filter((x) => x.offsetParent !== null)
-      .filter((x) => /add to (basket|cart)/i.test(`${x.innerText || ''} ${x.value || ''}`));
-    // The matrix has its own button; the dropdown form above it has another. Prefer the matrix one.
-    const b = all.find((x) => /matrix/i.test(`${x.className} ${x.id} ${x.getAttribute('data-action') || ''}`)) || all[all.length - 1];
-    if (!b) return null;
+    const desc = (x) => `${x.tagName}|${(x.innerText || x.value || '').trim().slice(0, 30)}|${x.className}|${x.getAttribute('type') || ''}|${x.getAttribute('data-toggle') || ''}`;
+    const pool = [...document.querySelectorAll('button, input[type="submit"], input[type="button"], a')]
+      .filter((x) => !x.getAttribute('data-toggle'));                 // tab headers are not submit buttons
+    // 1) the matrix's own add control: same class stem as the qty boxes, without "-qty"
+    let b = pool.find((x) => /matrix-add-to-basket(?!-qty)/i.test(x.className || ''));
+    // 2) a submit inside the matrix's form
+    if (!b && form) b = [...form.querySelectorAll('button, input[type="submit"]')].find((x) => !x.getAttribute('data-toggle'));
+    // 3) any visible add-to-basket control that is not a tab
+    if (!b) b = pool.filter((x) => x.offsetParent !== null).find((x) => /add to (basket|cart)|add$/i.test(`${x.innerText || ''} ${x.value || ''}`.trim()));
+    const formBtns = form ? [...form.querySelectorAll('button, input[type="submit"], input[type="button"], a')].map(desc).slice(0, 12) : [];
+    if (!b) return { id: null, formBtns, hasForm: !!form, formAction: form && form.getAttribute('action') };
     if (!b.id) b.id = 'clx-mxb-' + Math.floor(performance.now());
-    return { id: b.id, html: b.outerHTML.slice(0, 250), candidates: all.length };
-  }, hit.qtyId).catch(() => null);
+    return { id: b.id, html: b.outerHTML.slice(0, 250), formBtns, hasForm: !!form, formAction: form && form.getAttribute('action') };
+  }, hit.qtyId).catch((e) => ({ id: null, error: String(e.message || e) }));
   out.button = btn;
-  if (!btn) { out.reason = 'no Add to basket button for the matrix'; return out; }
-  await page.click('#' + btn.id).catch(() => {});
+  if (!btn || !btn.id) { out.reason = 'no Add to basket button for the matrix'; return out; }
+  await page.click('#' + btn.id, { timeout: 5000 }).catch(async () => {
+    out.clickFallback = true;
+    await page.evaluate((id) => { const e = document.getElementById(id); if (e) e.click(); }, btn.id).catch(() => {});
+  });
   await page.waitForTimeout(3500);
   const after = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
   out.cartBefore = before; out.cartAfter = after;
