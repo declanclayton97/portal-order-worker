@@ -191,6 +191,66 @@ async function selectInvoicePayment(page) {
 // size, stock, qty box, cart button), so a refused line can be added the way a person would: search
 // the code, find the row whose text carries it, set the qty, press that row's cart button. Returns
 // what it did; the unit-count gate in stage() still decides whether the order is ready.
+// Read the matrix grid: every Products[i] group with its field values, so a code can be matched
+// to a quantity cell. Used by addViaMatrix and (read-only) by diagnose.
+async function readMatrix(page) {
+  const tog = await page.evaluate(() => {
+    const hits = [...document.querySelectorAll('a,button,span,div')]
+      .filter((e) => e.offsetParent !== null && /switch to matrix view/i.test(e.innerText || ''))
+      .sort((a, b) => (a.innerText || '').trim().length - (b.innerText || '').trim().length);
+    const el = hits[0];
+    if (!el) return null;
+    if (!el.id) el.id = 'clx-mx-' + Math.floor(performance.now());
+    return el.id;
+  }).catch(() => null);
+  if (tog) { await page.click('#' + tog).catch(() => {}); await page.waitForTimeout(2500); }
+  return page.evaluate(() => {
+    const groups = {};
+    for (const e of document.querySelectorAll('input, select')) {
+      const m = /^Products\[(\d+)\]\.(.+)$/.exec(e.name || '');
+      if (!m) continue;
+      const g = (groups[m[1]] = groups[m[1]] || { i: Number(m[1]), fields: {} });
+      g.fields[m[2]] = e.value;
+      if (/^quantity$/i.test(m[2])) { if (!e.id) e.id = 'clx-mq-' + m[1]; g.qtyId = e.id; g.visible = e.offsetParent !== null; g.max = e.max || null;
+        // Attributes on the cell or its td can carry the article too.
+        const td = e.closest('td'); g.attrs = [...e.attributes, ...(td ? [...td.attributes] : [])].map((a) => `${a.name}=${a.value}`).join(' ').slice(0, 300); }
+    }
+    return { toggled: true, groups: Object.values(groups) };
+  }).catch((e) => ({ error: String(e.message || e), groups: [] }));
+}
+
+async function addViaMatrix(page, code, qty) {
+  const out = { added: false };
+  const mx = await readMatrix(page);
+  out.groups = mx.groups.length;
+  out.sample = mx.groups.slice(0, 3).map((g) => ({ fields: g.fields, attrs: g.attrs }));
+  const hit = mx.groups.find((g) => Object.values(g.fields).some((v) => String(v || '').replace(/\s/g, '') === code)
+    || String(g.attrs || '').includes(code));
+  if (!hit) { out.reason = `no matrix cell carries ${code} (${mx.groups.length} cells read)`; return out; }
+  if (!hit.qtyId) { out.reason = 'matrix cell has no quantity box'; return out; }
+  out.cell = { i: hit.i, fields: hit.fields, max: hit.max };
+  const before = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
+  await page.fill('#' + hit.qtyId, String(qty)).catch(() => {});
+  const btn = await page.evaluate((qid) => {
+    const q = document.getElementById(qid);
+    const form = q && q.closest('form');
+    const scope = form || document;
+    const b = [...scope.querySelectorAll('button, input[type="submit"], a')].filter((x) => x.offsetParent !== null)
+      .find((x) => /add to (basket|cart)/i.test(`${x.innerText || ''} ${x.value || ''}`));
+    if (!b) return null;
+    if (!b.id) b.id = 'clx-mxb-' + Math.floor(performance.now());
+    return b.id;
+  }, hit.qtyId).catch(() => null);
+  if (!btn) { out.reason = 'no Add to basket button for the matrix'; return out; }
+  await page.click('#' + btn).catch(() => {});
+  await page.waitForTimeout(3500);
+  const after = await page.evaluate(() => { const m = (document.body.innerText || '').match(/Cart contains:\s*(\d+)/i); return m ? Number(m[1]) : null; }).catch(() => null);
+  out.cartBefore = before; out.cartAfter = after;
+  out.added = before != null && after != null && after > before;
+  if (!out.added) out.reason = `cart count ${before} -> ${after}`;
+  return out;
+}
+
 async function addFromProductPage(page, code, qty) {
   const out = { code, qty, added: false };
   try {
@@ -229,7 +289,17 @@ async function addFromProductPage(page, code, qty) {
       return { inp: inp.id, btn: btn.id, rowText: (row.innerText || '').replace(/\s+/g, ' ').slice(0, 200), btnHtml: btn.outerHTML.slice(0, 200) };
     }, String(code)).catch((e) => ({ error: String(e.message || e) }));
     out.target = target;
-    if (!target || !target.inp) { out.reason = target && target.noControl ? 'row found but no qty/cart control' : 'no row carrying the code'; return out; }
+    if (!target || !target.inp) {
+      // MATRIX VIEW (3 Dec 2026). The style page (e.g. /…--6210) has no per-article rows: colour and
+      // size are dropdowns. "Switch to matrix view" renders a colour x size grid of Products[i].Quantity
+      // boxes; each cell's hidden Products[i].* fields carry the article. Find the cell whose fields
+      // hold the code, fill it, press the grid's Add to basket.
+      const mx = await addViaMatrix(page, String(code), qty);
+      out.matrix = mx;
+      if (mx.added) { out.added = true; out.via = 'matrix'; }
+      else out.reason = (target && target.noControl ? 'row found but no qty/cart control' : 'no row carrying the code') + `; matrix: ${mx.reason || 'not added'}`;
+      return out;
+    }
     await page.fill('#' + target.inp, String(qty)).catch(() => {});
     await page.click('#' + target.btn).catch(() => {});
     await page.waitForTimeout(3500);
@@ -622,6 +692,18 @@ export async function diagnose(page, { codes = [], shots = 2 } = {}) {
         }).catch(() => null);
         return { toggle: tog, ...(grid || { note: 'matrix opened but could not be read' }) };
       })();
+      // The hidden Products[i].* fields behind each matrix cell — what addViaMatrix matches on.
+      r.matrixFields = await page.evaluate((code) => {
+        const groups = {};
+        for (const e of document.querySelectorAll('input, select')) {
+          const m = /^Products\[(\d+)\]\.(.+)$/.exec(e.name || '');
+          if (!m) continue;
+          (groups[m[1]] = groups[m[1]] || {})[m[2]] = e.value;
+        }
+        const all = Object.entries(groups);
+        const hit = all.find(([, f]) => Object.values(f).some((v) => String(v || '').replace(/\s/g, '') === code));
+        return { count: all.length, first: all.slice(0, 3), hit: hit || null };
+      }, String(code)).catch((e) => ({ error: String(e.message || e) }));
       if (results.length < shots) {
         r.screenshot = `data:image/png;base64,${(await page.screenshot({ fullPage: false }).catch(() => Buffer.from(''))).toString('base64')}`;
       }
